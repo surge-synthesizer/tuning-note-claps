@@ -15,6 +15,13 @@ jobs:
   build_release:
     name: Build release
     runs-on: ${{ matrix.os }}
+    # the azure credential only trusts jobs in this environment
+    environment: ${{ matrix.name == 'win' && github.repository_owner == 'surge-synthesizer' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && 'windows-signing' || '' }}
+    permissions:
+      contents: read
+      id-token: write  # azure login
+    env:
+      SIGN_WINDOWS: ${{ matrix.name == 'win' && github.repository_owner == 'surge-synthesizer' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -47,6 +54,35 @@ jobs:
 
       - name: List files
         run: ls "${{ matrix.dir_build }}"
+
+      # sign before zipping, so the zip holds the signed copy
+      - name: Log in to Azure
+        if: env.SIGN_WINDOWS == 'true'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign Windows binary
+        if: env.SIGN_WINDOWS == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: oss-baconpaul
+          certificate-profile-name: oss-public-trust
+          files-folder: ${{ github.workspace }}/build/Release
+          files-folder-filter: clap
+
+      - name: Check Windows signature
+        if: env.SIGN_WINDOWS == 'true'
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem build/Release -Filter *.clap -File)
+          $sigs = @($files | ForEach-Object { Get-AuthenticodeSignature -LiteralPath $_.FullName })
+          $sigs | Format-List Path, Status, StatusMessage, SignerCertificate, TimeStamperCertificate
+          if ($sigs.Count -ne 1) { throw "Expected 1 file, found $($sigs.Count)" }
+          if ($sigs | Where-Object { $_.Status -ne 'Valid' -or -not $_.TimeStamperCertificate }) { throw "Unsigned or untimestamped files" }
 
       - name: Compress binary
         if: runner.os != 'macOS'
